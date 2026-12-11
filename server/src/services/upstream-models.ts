@@ -11,7 +11,15 @@ type CacheEntry = {
   expiresAt: number
   list: UpstreamModel[]
   byId: Map<string, UpstreamModel>
+  /** 上游刚失败(超时/非2xx):短 TTL 负缓存,避免同一请求内反复撞死上游 */
+  failed?: boolean
 }
+
+/** 失败负缓存 TTL:比成功 TTL 短,上游恢复后很快重试 */
+const NEG_CACHE_TTL_MS = Math.max(
+  5_000,
+  Number(process.env.SSEAPI_UPSTREAM_NEG_CACHE_MS) || 30_000,
+)
 
 const listCache = new Map<string, CacheEntry>()
 
@@ -75,7 +83,15 @@ async function fetchUpstreamModelList(model: ModelRow): Promise<UpstreamModel[]>
       },
       signal: AbortSignal.timeout(Math.min(30_000, Number(process.env.SSEAPI_UPSTREAM_TIMEOUT_MS) || 15_000)),
     })
-    if (!res.ok) return hit?.list ?? []
+    if (!res.ok) {
+      listCache.set(ck, {
+        expiresAt: Date.now() + NEG_CACHE_TTL_MS,
+        list: hit?.list ?? [],
+        byId: hit?.byId ?? new Map(),
+        failed: true,
+      })
+      return hit?.list ?? []
+    }
     const json = (await res.json()) as { data?: unknown; object?: string }
     const list = Array.isArray(json?.data)
       ? (json.data as UpstreamModel[])
@@ -89,6 +105,12 @@ async function fetchUpstreamModelList(model: ModelRow): Promise<UpstreamModel[]>
     })
     return list
   } catch {
+    listCache.set(ck, {
+      expiresAt: Date.now() + NEG_CACHE_TTL_MS,
+      list: hit?.list ?? [],
+      byId: hit?.byId ?? new Map(),
+      failed: true,
+    })
     return hit?.list ?? []
   }
 }
@@ -138,6 +160,10 @@ export async function resolveUpstreamModelEntry(model: ModelRow): Promise<Upstre
   const list = await fetchUpstreamModelList(model)
   const fromList = list.find((m) => String(m?.id ?? '') === upstreamName)
   if (fromList) return fromList
+
+  // 上游列表刚失败(负缓存命中):别再打第三轮 /models/<id>,直接用 DB 信息兜底
+  const entry = listCache.get(cacheKey(model))
+  if (entry?.failed && entry.expiresAt > Date.now()) return null
 
   return fetchUpstreamModelDirect(model, upstreamName)
 }
